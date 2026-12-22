@@ -3,6 +3,8 @@
 
 (Use this link, not the green Code button.)
 
+The instructions below are only if you are building from the build.bat and the separate files. You don't need to do any of these if you're just downloading from the link above as it is already done for you. Make sure you read the notes at the bottom of the readme below!
+
 # Aircraft Tracker
 
 Tracks aircraft with an ASCOM telescope mount (alt-az or EQ). Shows nearby planes on a map
