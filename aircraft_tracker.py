@@ -1,6 +1,6 @@
 """
 Aircraft Tracker - follows aircraft with an ASCOM telescope mount
-(e.g. Sky-Watcher AZ-EQ6 Pro in alt-az mode).
+(e.g. Sky-Watcher AZ-EQ6 Pro). Alt-az mode only.
 
 Aircraft positions come from ADS-B data: either a free online feed
 (adsb.fi / adsb.lol) or your own receiver (dump1090 / tar1090).
@@ -9,6 +9,8 @@ Needs:  pip install pywin32        (nothing else - standard library only)
 Run:    python aircraft_tracker.py
 """
 import base64
+import colorsys
+import io
 import json
 import math
 import os
@@ -21,10 +23,14 @@ import urllib.request
 import tkinter as tk
 from tkinter import ttk, messagebox
 
+from camera import CameraWindow
+from flightinfo import InfoPanel
+
 BASE_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False)
                            else os.path.abspath(__file__))
 SETTINGS_FILE = os.path.join(BASE_DIR, "aircraft_settings.json")
 MOUNT_FILE = os.path.join(BASE_DIR, "data", "mount.txt")
+LOG_FILE = os.path.join(BASE_DIR, "data", "tracking_log.csv")
 
 SOURCES = {
     "adsb.fi (online, free)": "https://opendata.adsb.fi/api/v2/lat/{lat}/lon/{lon}/dist/{nm}",
@@ -84,6 +90,49 @@ def sun_altaz(lat, lon, t=None):
     return math.degrees(alt), math.degrees(az) % 360.0
 
 
+def moon_altaz(obs, t=None):
+    """Moon (alt, az) as seen from obs, without refraction (good to about 0.1 deg).
+    Shortened series from Meeus, Astronomical Algorithms, chapter 47."""
+    t = time.time() if t is None else t
+    T = (t + 69.0) / 86400.0 / 36525.0 + (2440587.5 - 2451545.0) / 36525.0
+    lp = 218.3164477 + 481267.88123421 * T
+    args = [math.radians(c + r * T) for c, r in (
+        (297.8501921, 445267.1114034), (357.5291092, 35999.0502909),
+        (134.9633964, 477198.8675055), (93.2720950, 483202.0175233))]
+
+    def series(terms, fn):
+        return sum(c * fn(sum(k * a for k, a in zip(m, args))) for c, *m in terms)
+
+    lon_dist = (  # longitude (1e-6 deg), distance (m), then multiples of D, M, M', F
+        (6288774, -20905355, 0, 0, 1, 0), (1274027, -3699111, 2, 0, -1, 0),
+        (658314, -2955968, 2, 0, 0, 0), (213618, -569925, 0, 0, 2, 0),
+        (-185116, 48888, 0, 1, 0, 0), (-114332, -3149, 0, 0, 0, 2),
+        (58793, 246158, 2, 0, -2, 0), (57066, -152138, 2, -1, -1, 0),
+        (53322, -170733, 2, 0, 1, 0), (45758, -204586, 2, -1, 0, 0),
+        (-40923, -129620, 0, 1, -1, 0), (-34720, 108743, 1, 0, 0, 0),
+        (-30383, 104755, 0, 1, 1, 0))
+    lats = (  # latitude (1e-6 deg), then multiples of D, M, M', F
+        (5128122, 0, 0, 0, 1), (280602, 0, 0, 1, 1), (277693, 0, 0, 1, -1),
+        (173237, 2, 0, 0, -1), (55413, 2, 0, -1, 1), (46271, 2, 0, -1, -1),
+        (32573, 2, 0, 0, 1), (17198, 0, 0, 2, 1))
+    lam = math.radians(lp + series([(v[0], *v[2:]) for v in lon_dist], math.sin) * 1e-6)
+    r = 385000560.0 + series([(v[1], *v[2:]) for v in lon_dist], math.cos)
+    beta = math.radians(series(lats, math.sin) * 1e-6)
+    eps = math.radians(23.439291 - 0.0130042 * T)
+    ra = math.atan2(math.sin(lam) * math.cos(eps) - math.tan(beta) * math.sin(eps), math.cos(lam))
+    dec = math.asin(math.sin(beta) * math.cos(eps) + math.cos(beta) * math.sin(eps) * math.sin(lam))
+    gmst = (280.46061837 + 360.98564736629 * (t / 86400.0 + 2440587.5 - 2451545.0)) % 360.0
+    ge = ra - math.radians(gmst)                      # longitude the Moon is overhead at
+    moon = (r * math.cos(dec) * math.cos(ge), r * math.cos(dec) * math.sin(ge), r * math.sin(dec))
+    dx, dy, dz = (m - o for m, o in zip(moon, ecef(*obs)))    # allows for parallax (up to 1 deg)
+    la, lo = math.radians(obs[0]), math.radians(obs[1])
+    e = -math.sin(lo) * dx + math.cos(lo) * dy
+    n = -math.sin(la) * (math.cos(lo) * dx + math.sin(lo) * dy) + math.cos(la) * dz
+    u = math.cos(la) * (math.cos(lo) * dx + math.sin(lo) * dy) + math.sin(la) * dz
+    return (math.degrees(math.atan2(u, math.hypot(e, n))),
+            math.degrees(math.atan2(e, n)) % 360.0)
+
+
 def swap_frame(a, b, lat):
     """(alt, az) -> (dec, hour angle), and the same formula goes back again."""
     a, b, la = math.radians(a), math.radians(b), math.radians(lat)
@@ -121,6 +170,7 @@ class Plane:
         if d.get("alt_baro") == "ground":
             raise ValueError("on the ground")
         self.hex = str(d["hex"]).lower()
+        self.d = d
         self.lat, self.lon = float(d["lat"]), float(d["lon"])
         alt = d.get("alt_geom")
         if alt is None:
@@ -140,8 +190,8 @@ class Plane:
         self.type = d.get("t") or ""
         self.category = d.get("category") or ""
 
-    def position(self, t):
-        dt = max(0.0, min(t - self.t_fix, 30.0))
+    def position(self, t, horizon=30.0):
+        dt = max(0.0, min(t - self.t_fix, horizon))
         dist = self.gs * dt
         th = math.radians(self.track)
         lat = self.lat + dist * math.cos(th) / 111320.0
@@ -174,30 +224,75 @@ HELI_SHAPE = ((0, -7), (3, -4), (3, 1), (1, 3), (1, 11), (4, 11), (4, 13), (-4, 
               (-1, 11), (-1, 3), (-3, 1), (-3, -4))
 OTHER_SHAPE = ((0, -10), (7, 8), (0, 4), (-7, 8))
 
-# ICAO type codes; any other type code is treated as a jet
-PROP_TYPES = set("""C150 C152 C170 C172 C72R C177 C182 C82R C206 C210 C208 PA18 P28A P28B P28R
-P28T PA24 PA27 PA31 PA32 PA34 PA38 PA44 PA46 P46T SR20 SR22 S22T DA40 DA42 DA62 DV20 BE20 BE33
-BE35 BE36 BE58 BE9L B350 PC12 PC6T TBM7 TBM8 TBM9 AT43 AT45 AT46 AT72 AT75 AT76 DH8A DH8B DH8C
-DH8D SF34 SB20 D228 D328 JS31 JS32 JS41 E110 E120 F27 F50 BN2P BN2T DHC6 C130 C30J A400 P3 RV6
-RV7 RV8 GA8 M20P M20T AA5 TB20 G115""".split())
-HELI_TYPES = set("""EC20 EC30 EC35 EC45 EC55 EC75 A109 A119 A139 A169 A189 AS50 AS55 AS65 B06 B407
-B412 B429 R22 R44 R66 S61 S76 S92 H47 H60 H64 EH10 EXPL G2CA MI8""".split())
+def _mirror(*right):
+    """Full outline from its right-hand half, listed nose to tail."""
+    return right + tuple((-x, y) for x, y in reversed(right) if x)
+
+
+WIDE_SHAPE = _mirror((0, -14), (3, -10), (3, -4), (15, 5), (15, 8), (3, 3), (2, 9), (7, 13), (7, 15), (0, 13))
+HEAVY_SHAPE = _mirror((0, -14), (3, -10), (3, -5), (6, -3), (6, -6), (8, -6), (8, -1), (10, 1), (10, -2),
+                      (12, -2), (12, 3), (16, 6), (16, 9), (3, 3), (2, 9), (7, 13), (7, 15), (0, 13))
+BIZ_SHAPE = _mirror((0, -12), (1.5, -8), (1.5, -1), (10, 4), (10, 6), (1.5, 3), (1.5, 4), (4, 4), (4, 9),
+                    (1.5, 9), (1, 10), (6, 11), (6, 13), (0, 12))
+FAST_SHAPE = _mirror((0, -13), (2, -6), (2, -3), (10, 6), (10, 8), (3, 7), (3, 9), (6, 12), (2, 12), (0, 10))
+TWIN_SHAPE = _mirror((0, -11), (2, -8), (2, -3), (4, -3), (4, -6), (6, -6), (6, -3), (13, -2), (13, 1),
+                     (2, 2), (1.5, 8), (6, 9), (6, 11), (0, 11))
+GLIDER_SHAPE = _mirror((0, -9), (1, -6), (1, -2), (17, -1), (17, 1), (1, 2), (0.7, 8), (5, 9), (5, 10), (0, 10))
+BALLOON_SHAPE = _mirror((0, -12), (5, -10), (8, -5), (7, 0), (3, 5), (1.5, 6), (2.5, 7), (2.5, 11), (0, 11))
+DRONE_SHAPE = ((-9, -11), (-5, -7), (-2, -4), (2, -4), (5, -7), (9, -11), (11, -9), (7, -5), (4, -2), (4, 2),
+               (7, 5), (11, 9), (9, 11), (5, 7), (2, 4), (-2, 4), (-5, 7), (-9, 11), (-11, 9), (-7, 5),
+               (-4, 2), (-4, -2), (-7, -5), (-11, -9))
+
+
+def _types(text):
+    return set(text.split())
+
+
+# ICAO type codes; a code not listed here falls back to the ADS-B category, then to "jet"
+PROP_TYPES = _types("""C150 C152 C170 C172 C72R C177 C182 C82R C206 C210 C208 PA18 P28A P28B P28R
+P28T PA24 PA32 PA38 PA46 P46T SR20 SR22 S22T DA40 DV20 BE33 BE35 BE36 PC12 PC6T TBM7 TBM8 TBM9
+RV6 RV7 RV8 GA8 M20P M20T AA5 TB20 G115""")
+TWIN_TYPES = _types("""PA27 PA31 PA34 PA44 DA42 DA62 BE20 BE58 BE9L B350 AT43 AT45 AT46 AT72 AT75 AT76
+DH8A DH8B DH8C DH8D SF34 SB20 D228 D328 JS31 JS32 JS41 E110 E120 F27 F50 BN2P BN2T DHC6 C130 C30J
+A400 P3""")
+HELI_TYPES = _types("""EC20 EC30 EC35 EC45 EC55 EC75 A109 A119 A139 A169 A189 AS50 AS55 AS65 B06 B407
+B412 B429 R22 R44 R66 S61 S76 S92 H47 H60 H64 EH10 EXPL G2CA MI8""")
+HEAVY_TYPES = _types("""A124 A225 A342 A343 A345 A346 A388 B741 B742 B743 B744 B748 B74S B74R BLCF
+C5M C17 IL76 IL96 K35R E3CF E3TF""")
+WIDE_TYPES = _types("""A306 A30B A310 A332 A333 A337 A338 A339 A359 A35K B762 B763 B764 B772 B773 B77L
+B77W B778 B779 B788 B789 B78X MD11 DC10 A3ST""")
+BIZ_TYPES = _types("""C25A C25B C25C C25M C500 C510 C525 C550 C560 C56X C650 C680 C68A C700 C750 CL30
+CL35 CL60 GL5T GL7T GLEX GLF4 GLF5 GLF6 GA5C GA6C G150 G280 E50P E55P E545 E550 FA10 FA20 FA50 FA7X
+FA8X F900 F2TH LJ35 LJ40 LJ45 LJ60 LJ75 H25B HA4T PC24 EA50 SF50 PRM1 BE40""")
+FAST_TYPES = _types("""EUFI F15 F16 F18 F18H F18S F22 F35 TOR HAWK T38 RFAL GRIF SU27 MG29 A10 PC21 TEX2
+TUCA""")
+GLIDER_TYPES = _types("""GLID DISC DG40 DG80 AS21 AS25 AS29 LS4 LS8 VENT ARCP""")
+
+KINDS = (("jet", "Airliner"), ("wide", "Wide-body"), ("heavy", "4-engine"), ("biz", "Business jet"),
+         ("fast", "Fast jet"), ("twin", "Twin prop"), ("prop", "Light prop"), ("heli", "Helicopter"),
+         ("glider", "Glider"), ("balloon", "Balloon"), ("drone", "Drone"), ("other", "Unknown"))
 
 
 def aircraft_kind(type_code, category):
-    """"jet", "prop", "heli" or "other", from the type code, else the ADS-B category."""
-    if category == "A7" or type_code in HELI_TYPES:
-        return "heli"
-    if type_code in PROP_TYPES:
-        return "prop"
-    if type_code in ("GLID", "BALL"):
-        return "other"
+    """One of the KINDS keys, from the type code, else the ADS-B category."""
+    if type_code == "BALL" or category == "B2":
+        return "balloon"
+    for kind, types in (("heli", HELI_TYPES), ("heavy", HEAVY_TYPES), ("wide", WIDE_TYPES),
+                        ("biz", BIZ_TYPES), ("fast", FAST_TYPES), ("twin", TWIN_TYPES),
+                        ("prop", PROP_TYPES), ("glider", GLIDER_TYPES)):
+        if type_code in types:
+            return kind
+    special = {"A7": "heli", "B1": "glider", "B4": "glider", "B6": "drone"}.get(category)
+    if special:
+        return special
     if type_code:
         return "jet"
-    return {"A1": "prop", "A2": "jet", "A3": "jet", "A4": "jet", "A5": "jet"}.get(category, "other")
+    return {"A1": "prop", "A2": "jet", "A3": "jet", "A4": "jet", "A5": "wide", "A6": "fast"}.get(category, "other")
 
 
-SHAPES = {"jet": PLANE_SHAPE, "prop": PROP_SHAPE, "heli": HELI_SHAPE, "other": OTHER_SHAPE}
+SHAPES = {"jet": PLANE_SHAPE, "wide": WIDE_SHAPE, "heavy": HEAVY_SHAPE, "biz": BIZ_SHAPE,
+          "fast": FAST_SHAPE, "twin": TWIN_SHAPE, "prop": PROP_SHAPE, "heli": HELI_SHAPE,
+          "glider": GLIDER_SHAPE, "balloon": BALLOON_SHAPE, "drone": DRONE_SHAPE, "other": OTHER_SHAPE}
 
 
 def world_px(lat, lon, z):
@@ -305,19 +400,39 @@ def fit_model(points):
             "resid": res, "worst": max(abs(x) for x in res)}
 
 
+def alt_colour(ft):
+    """Trail colour by height: orange when low, through green and blue to purple at 40,000 ft."""
+    f = int(max(0.0, min(ft, 40000.0)) // 2000) * 2000 / 40000.0
+    r, g, b = colorsys.hsv_to_rgb(0.08 + 0.72 * f, 0.9, 0.95)
+    return "#%02x%02x%02x" % (int(r * 255), int(g * 255), int(b * 255))
+
+
 def px_latlon(px, py, z):
     """Inverse of world_px."""
     n = 256 * 2 ** z
     return math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * py / n)))), px / n * 360.0 - 180.0
 
 
-def load_tile(z, x, y):
-    """PNG bytes of one map tile, kept on disk for 30 days."""
+SAT_URL = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+SAT_CREDIT = "Tiles \u00a9 Esri \u2014 Source: Esri, Vantor, Earthstar Geographics, and the GIS User Community"
+
+
+def load_tile(z, x, y, layer="street"):
+    """PNG bytes of one map tile. Street tiles are kept on disk for 30 days; satellite
+    imagery (Esri's terms don't allow saving it) is only ever held in memory."""
+    headers = {"User-Agent": "AircraftTracker/1.0 (personal ADS-B app)"}
+    if layer == "satellite":
+        from PIL import Image                 # the imagery is JPEG, which Tk can't show
+        req = urllib.request.Request(SAT_URL.format(z=z, x=x, y=y), headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            raw = r.read()
+        out = io.BytesIO()
+        Image.open(io.BytesIO(raw)).convert("RGB").save(out, "PNG")
+        return out.getvalue()
     path = os.path.join(TILE_DIR, f"{z}_{x}_{y}.png")
     fresh = os.path.exists(path) and time.time() - os.path.getmtime(path) < 30 * 86400
     if not fresh:
-        req = urllib.request.Request(TILE_URL.format(z=z, x=x, y=y),
-                                     headers={"User-Agent": "AircraftTracker/1.0 (personal ADS-B app)"})
+        req = urllib.request.Request(TILE_URL.format(z=z, x=x, y=y), headers=headers)
         with urllib.request.urlopen(req, timeout=8) as r:
             png = r.read()
         os.makedirs(TILE_DIR, exist_ok=True)
@@ -344,8 +459,10 @@ class App(tk.Tk):
     BLEND_TAU = 2.0      # s     smoothing of jumps when a new position report arrives
     SUN_KEEP_OUT = 10.0  # deg
     LOST_DEG = 30.0      # deg
+    SETTLE_S = 2.0       # s     allowance for a GoTo to speed up and slow down
+    CLOSE_DEG = 3.0      # deg   GoTo again if it arrives further behind than this
+    MAX_SLEWS = 4
     POLL_S = 2.0         # s     between feed requests (be kind to the free servers)
-    MERIDIAN_LIMIT = 10.0  # deg  EQ: how far past the meridian before stopping
     COLS = ("Callsign", "Type", "Alt (ft)", "Speed (kt)", "Range (km)", "Elev", "Az")
 
     def __init__(self):
@@ -374,6 +491,7 @@ class App(tk.Tk):
             "minalt": tk.StringVar(value=str(cfg.get("minalt", "5"))),
             "lead": tk.StringVar(value=str(cfg.get("lead", "0.3"))),
             "step": tk.StringVar(value="0.05"),
+            "maxrate": tk.StringVar(value=str(cfg.get("maxrate", ""))),
             "solar": tk.BooleanVar(value=False),
         }
         keys = ("feed", "state", "target", "mount", "err", "rates", "offs")
@@ -383,6 +501,7 @@ class App(tk.Tk):
         self.fetch_url = ""
         self.planes = {}
         self.selected = None
+        self.trails = {}                  # hex -> [(lat, lon, alt_ft, time)] of past positions
         self.last_ok = None
         self.feed_err = None
         self.lock = threading.Lock()
@@ -391,11 +510,18 @@ class App(tk.Tk):
         self.last_draw = 0.0
 
         self.mount = None
-        self.eq = False
         self.model, self.cal_pts = None, []
         self.signs = (1.0, 1.0)
         self.goto_mode = False
         self.max_rate = 2.0
+        self.rate_known = True
+        self.history, self.log_new = [], True
+        self.sent = {}                # last rate sent to each axis, and when
+        self.goto_speed = None        # measured GoTo speed, deg/s
+        self.signs_known = False      # axis directions checked since connecting
+        self.limited = False          # axis speed limit hit on the last update
+        self.slews, self.slew_from = 0, (0.0, 0.0)
+        self.slew_done, self.t_due = False, 0.0
         self.mode = "idle"            # idle | slewing | tracking
         self.tracked = None
         self.rec = None
@@ -409,6 +535,7 @@ class App(tk.Tk):
 
         self.zoom = 9
         self.tiles, self.tile_wanted, self.map_pts = {}, {}, []
+        self.layer = "street"
         self.tile_jobs, self.tile_done = queue.Queue(), queue.Queue()
         threading.Thread(target=self.tile_loop, daemon=True).start()
 
@@ -437,10 +564,32 @@ class App(tk.Tk):
     def build(self):
         self.columnconfigure(1, weight=1)
         self.rowconfigure(0, weight=1)
-        left = ttk.Frame(self, padding=8)
-        left.grid(row=0, column=0, sticky="ns")
+        side = ttk.Frame(self)
+        side.grid(row=0, column=0, sticky="ns")
+        buttons = ttk.Frame(side, padding=(8, 8, 8, 0))     # never scrolls, so STOP is always there
+        buttons.pack(fill="x")
+        left = self.scroll_column(side)
         right = ttk.Frame(self, padding=(0, 8, 8, 8))
         right.grid(row=0, column=1, sticky="nsew")
+
+        box = ttk.LabelFrame(left, text="Status", padding=6)
+        box.pack(fill="x", pady=(0, 8))
+        labels = (("State", "state"), ("Target", "target"), ("Mount", "mount"),
+                  ("Error", "err"), ("Rates", "rates"), ("Nudges", "offs"))
+        for r, (text, key) in enumerate(labels):
+            ttk.Label(box, text=text + ":").grid(row=r, column=0, sticky="nw")
+            ttk.Label(box, textvariable=self.s[key], wraplength=190, justify="left").grid(
+                row=r, column=1, sticky="w", padx=6)
+
+        nud = ttk.LabelFrame(left, text="Nudge (arrows; , . for time)", padding=6)
+        nud.pack(fill="x", pady=(0, 8))
+        spec = (("Alt +", dict(alt=1), 0, 1), ("Alt -", dict(alt=-1), 2, 1),
+                ("Az -", dict(az=-1), 1, 0), ("Az +", dict(az=1), 1, 2),
+                ("Earlier", dict(t=-1), 3, 0), ("Later", dict(t=1), 3, 2))
+        for text, kw, r, c in spec:
+            ttk.Button(nud, text=text, width=8, command=lambda kw=kw: self.nudge(**kw)).grid(
+                row=r, column=c, padx=2, pady=1)
+        ttk.Button(nud, text="Reset", width=8, command=self.reset_nudges).grid(row=2, column=1)
 
         # location
         loc = ttk.LabelFrame(left, text="Your location", padding=8)
@@ -474,14 +623,15 @@ class App(tk.Tk):
         op.pack(fill="x")
         for r, (label, key) in enumerate((("Min elevation (deg)", "minalt"),
                                           ("Lead time (s)", "lead"),
-                                          ("Nudge step (deg)", "step"))):
+                                          ("Nudge step (deg)", "step"),
+                                          ("Max speed (deg/s)\nblank = automatic", "maxrate"))):
             ttk.Label(op, text=label).grid(row=r, column=0, sticky="w", pady=1)
             ttk.Entry(op, textvariable=self.v[key], width=6).grid(row=r, column=1, sticky="w", padx=6)
         ttk.Checkbutton(op, text="Solar filter fitted\n(allow pointing near the Sun)",
-                        variable=self.v["solar"]).grid(row=3, column=0, columnspan=2,
+                        variable=self.v["solar"]).grid(row=4, column=0, columnspan=2,
                                                        sticky="w", pady=(6, 0))
         ttk.Label(left, wraplength=270, justify="left", foreground="#444", text=(
-            "Works in alt-az or EQ mode. Align (and polar align for EQ) first. "
+            "Alt-az mode only. Level the tripod and align first. "
             "ADS-B positions are a second or two old, so expect to nudge. Keep a hand "
             "ready for STOP, and keep clear of the mount while it moves.")).pack(
             anchor="w", pady=(10, 0))
@@ -501,35 +651,19 @@ class App(tk.Tk):
         for i, (text, d) in enumerate((("+", 1), ("\u2212", -1))):
             ttk.Button(mf, text=text, width=3, command=lambda d=d: self.set_zoom(d)).place(x=8, y=8 + 30 * i)
         ttk.Button(mf, text="\u25ce", width=3, command=self.recentre).place(x=8, y=68)
+        self.layer_btn = ttk.Button(mf, text="Sat", width=4, command=self.toggle_layer)
+        self.layer_btn.place(x=8, y=98)
 
-        panel = ttk.Frame(top, padding=(10, 0))
-        panel.pack(side="right", fill="y")
-        mf.pack(side="left", fill="both", expand=True)    # packed after the panel so it can't squeeze it
-        ttk.Button(panel, text="1. Connect mount...", command=self.connect).pack(fill="x", ipady=2)
-        ttk.Button(panel, text="2. Track selected aircraft", command=self.track_selected).pack(
+        mf.pack(side="left", fill="both", expand=True)
+        self.info = InfoPanel(top, self, mf)
+
+        ttk.Button(buttons, text="1. Connect mount...", command=self.connect).pack(fill="x", ipady=2)
+        ttk.Button(buttons, text="2. Track selected aircraft", command=self.track_selected).pack(
             fill="x", pady=4, ipady=2)
-        tk.Button(panel, text="STOP  (Esc)", bg="#d9534f", fg="white",
+        tk.Button(buttons, text="STOP  (Esc)", bg="#d9534f", fg="white",
                   font=("Segoe UI", 12, "bold"),
                   command=lambda: self.stop("STOPPED by user.")).pack(fill="x", ipady=4)
-
-        box = ttk.LabelFrame(panel, text="Status", padding=6)
-        box.pack(fill="x", pady=6)
-        labels = (("State", "state"), ("Target", "target"), ("Mount", "mount"),
-                  ("Error", "err"), ("Rates", "rates"), ("Nudges", "offs"))
-        for r, (text, key) in enumerate(labels):
-            ttk.Label(box, text=text + ":").grid(row=r, column=0, sticky="nw")
-            ttk.Label(box, textvariable=self.s[key], wraplength=300, justify="left").grid(
-                row=r, column=1, sticky="w", padx=6)
-
-        nud = ttk.LabelFrame(panel, text="Nudge (arrow keys; , and . for time)", padding=6)
-        nud.pack(fill="x")
-        spec = (("Alt +", dict(alt=1), 0, 1), ("Alt -", dict(alt=-1), 2, 1),
-                ("Az -", dict(az=-1), 1, 0), ("Az +", dict(az=1), 1, 2),
-                ("Earlier", dict(t=-1), 3, 0), ("Later", dict(t=1), 3, 2))
-        for text, kw, r, c in spec:
-            ttk.Button(nud, text=text, width=8, command=lambda kw=kw: self.nudge(**kw)).grid(
-                row=r, column=c, padx=2, pady=1)
-        ttk.Button(nud, text="Reset", width=8, command=self.reset_nudges).grid(row=2, column=1)
+        ttk.Button(buttons, text="Camera...", command=self.open_camera).pack(fill="x", pady=4)
 
         # aircraft list
         lf = ttk.Frame(right)
@@ -544,6 +678,35 @@ class App(tk.Tk):
         sb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", lambda _e: self.track_selected())
+
+    def scroll_column(self, parent):
+        """A vertically scrolling frame that fills the rest of parent."""
+        holder = ttk.Frame(parent)
+        holder.pack(fill="both", expand=True, pady=(8, 0))
+        cv = tk.Canvas(holder, highlightthickness=0, width=280, height=100)
+        bg = ttk.Style().lookup("TFrame", "background")
+        if bg:
+            cv.configure(bg=bg)
+        sb = ttk.Scrollbar(holder, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        inner = ttk.Frame(cv, padding=(8, 0, 8, 8))
+        win = cv.create_window(0, 0, window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda _e: cv.configure(scrollregion=cv.bbox("all"),
+                                                          width=inner.winfo_reqwidth()))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
+
+        def wheel(e):
+            if isinstance(e.widget, str) or isinstance(e.widget, ttk.Combobox):
+                return          # leave drop-down lists alone
+            if inner.winfo_height() > cv.winfo_height():
+                cv.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+        cv.configure(yscrollincrement=30)
+        holder.bind("<Enter>", lambda _e: cv.bind_all("<MouseWheel>", wheel))
+        holder.bind("<Leave>", lambda _e: cv.unbind_all("<MouseWheel>"))
+        return inner
 
     # ------------------------------------------------------------ settings
     def apply_settings(self):
@@ -567,7 +730,7 @@ class App(tk.Tk):
         try:
             with open(SETTINGS_FILE, "w") as f:
                 json.dump({k: self.v[k].get() for k in
-                           ("lat", "lon", "elev", "source", "url", "nm", "minalt", "lead")}, f)
+                           ("lat", "lon", "elev", "source", "url", "nm", "minalt", "lead", "maxrate")}, f)
         except Exception:
             pass
 
@@ -611,6 +774,7 @@ class App(tk.Tk):
             t, planes, msg = box
             if planes is not None:
                 self.planes = {p.hex: p for p in planes}
+                self.record_trails()
                 self.last_ok, self.feed_err = t, None
             elif msg:
                 self.feed_err = msg
@@ -627,6 +791,47 @@ class App(tk.Tk):
         elif not self.tile_done.empty():      # show tiles as they arrive
             self.draw_map(now)
         self.after(250, self.pump)
+
+    def record_trails(self):
+        """Remember where each aircraft has been, for the trail shown when you select one."""
+        for p in self.planes.values():
+            tr = self.trails.setdefault(p.hex, [])
+            if tr:
+                la, lo, _, t0 = tr[-1]
+                if p.t_fix <= t0 + 0.5:
+                    continue
+                if math.hypot((p.lat - la) * 111320, (p.lon - lo) * 111320 * math.cos(math.radians(la))) < 100:
+                    continue
+            tr.append((p.lat, p.lon, p.alt_ft, p.t_fix))
+            if len(tr) > 2000:
+                del tr[:200]
+        old = time.time() - 3600
+        for h in [h for h, tr in self.trails.items() if tr[-1][3] < old]:
+            del self.trails[h]
+
+    def draw_trail(self, cv, p, now, left, top, z):
+        lat, lon, _ = p.position(now)
+        pts = [(*world_px(la, lo, z), alt, t) for la, lo, alt, t in self.trails.get(p.hex, [])]
+        pts.append((*world_px(lat, lon, z), p.alt_ft, now))
+        runs, cur = [], None
+        for a, b in zip(pts, pts[1:]):
+            if b[3] - a[3] > 90:                 # the feed lost it for a while: don't join across the gap
+                cur = None
+                continue
+            col = alt_colour((a[2] + b[2]) / 2)
+            if cur is None or cur[0] != col:
+                cur = [col, [(a[0] - left, a[1] - top)]]
+                runs.append(cur)
+            cur[1].append((b[0] - left, b[1] - top))
+        for col, line in runs:
+            flat = [v for xy in line for v in xy]
+            if len(flat) >= 4:
+                cv.create_line(flat, fill="black", width=5, capstyle="round", joinstyle="round")
+                cv.create_line(flat, fill=col, width=3, capstyle="round", joinstyle="round")
+        w = cv.winfo_width()                     # small height scale, top right
+        for i in range(5):
+            cv.create_rectangle(w - 190 + 36 * i, 6, w - 154 + 36 * i, 16, fill=alt_colour(i * 10000 + 1), outline="")
+            self.halo(cv, w - 172 + 36 * i, 26, f"{i * 10}k", font=("Segoe UI", 7))
 
     def look(self, p, t):
         lat, lon, h = p.position(t)
@@ -696,6 +901,9 @@ class App(tk.Tk):
         ttk.Checkbutton(box, text="Fast", variable=fast).pack()
         step("4. With the landmark centred, press:")
         ttk.Button(box, text="Sync bearing", command=self.sync_bearing).pack(fill="x")
+        step("Or use the Moon instead of steps 1 to 4: centre it in the eyepiece with "
+             "the buttons above, then press:")
+        ttk.Button(box, text="Sync on Moon", command=self.sync_moon).pack(fill="x")
         ttk.Label(box, textvariable=self.align_msg, wraplength=300, foreground="#6a1b9a").pack(pady=(10, 0))
 
         ttk.Label(side, text="Multi-landmark align (alt-az)", font=("Segoe UI", 10, "bold")).pack(anchor="w")
@@ -745,8 +953,6 @@ class App(tk.Tk):
     def record_point(self):
         if self.mount is None:
             self.fit_msg.set("Connect the mount first.")
-        elif self.eq:
-            self.fit_msg.set("Multi-landmark align is for alt-az mode.")
         elif not self.landmark:
             self.fit_msg.set("Pick a landmark on the map first (step 2).")
         else:
@@ -810,8 +1016,6 @@ class App(tk.Tk):
         """Tell the mount it is pointing at this alt/az."""
         m = self.mount
         self.model = None
-        if self.eq:
-            raise RuntimeError("This is for alt-az mode. In EQ mode, polar and star align instead.")
         try:
             direct = bool(m.CanSyncAltAz)
         except Exception:
@@ -839,6 +1043,15 @@ class App(tk.Tk):
         self._sync(lambda: (float(self.mount.Altitude),
                             look_angles(self.obs, *self.landmark, self.obs[2])[1]))
 
+    def sync_moon(self):
+        alt, az = moon_altaz(self.obs)
+        if alt < 5.0:
+            self.align_msg.set(f"The Moon is too low or not up (elevation {alt:.1f} deg).")
+        elif self.sun_conflict(alt, az, time.time()):
+            self.align_msg.set("The Moon is too close to the Sun. Don't point there.")
+        else:
+            self._sync(lambda: (alt, az))
+
     def _sync(self, target):
         if self.mount is None:
             self.align_msg.set("Connect the mount first.")
@@ -856,13 +1069,13 @@ class App(tk.Tk):
         while not self.quit.is_set():
             key = self.tile_jobs.get()
             try:
-                png = load_tile(*key) if key[0] == self.zoom else None
+                png = load_tile(*key) if key[0] == self.zoom and key[3] == self.layer else None
             except Exception:
                 png = None
             self.tile_done.put((key, png))
 
     def set_zoom(self, d):
-        self.zoom = max(5, min(14, self.zoom + d))
+        self.zoom = max(5, min(19, self.zoom + d))
         self.draw_map(time.time())
 
     def draw_map(self, now):
@@ -873,6 +1086,9 @@ class App(tk.Tk):
                     self.tiles[key] = tk.PhotoImage(data=base64.b64encode(png))
                 except Exception:
                     pass
+        if len(self.tiles) > 500:      # don't grow forever
+            self.tiles.clear()
+            self.tile_wanted.clear()
         cv, z = self.map, self.zoom
         w, h = cv.winfo_width(), cv.winfo_height()
         cv.delete("all")
@@ -883,7 +1099,7 @@ class App(tk.Tk):
             for ty in range(int(top // 256), int((top + h) // 256) + 1):
                 if not 0 <= ty < 2 ** z:
                     continue
-                key = (z, tx % 2 ** z, ty)
+                key = (z, tx % 2 ** z, ty, self.layer)
                 if key in self.tiles:
                     cv.create_image(tx * 256 - left, ty * 256 - top, image=self.tiles[key], anchor="nw")
                 elif now - self.tile_wanted.get(key, 0) > 60:   # ask once, retry later
@@ -899,13 +1115,15 @@ class App(tk.Tk):
         for az, colour, label in rays:
             dx, dy = math.sin(math.radians(az)), -math.cos(math.radians(az))
             cv.create_line(x, y, x + 140 * dx, y + 140 * dy, fill=colour, width=3, dash=(6, 4))
-            cv.create_text(x + 155 * dx, y + 155 * dy, text=label, fill="black",
-                           font=("Segoe UI", 9, "bold"))
+            self.halo(cv, x + 155 * dx, y + 155 * dy, label)
         if self.landmark:
             px, py = world_px(*self.landmark, z)
             mx, my = px - left, py - top
             cv.create_line(x, y, mx, my, fill="#6a1b9a", width=2)
             cv.create_oval(mx - 5, my - 5, mx + 5, my + 5, outline="#6a1b9a", width=3)
+        sel_plane = self.planes.get(self.selected)
+        if sel_plane is not None:
+            self.draw_trail(cv, sel_plane, now, left, top, z)
         self.map_pts = []
         for p in self.planes.values():
             lat, lon, _ = p.position(now)
@@ -915,27 +1133,48 @@ class App(tk.Tk):
                 continue
             self.map_pts.append((x, y, p.hex))
             sel = p.hex == self.selected
-            a = math.radians(p.track)
+            kind = aircraft_kind(p.type, p.category)
+            a = math.radians(0 if kind == "balloon" else p.track)
             c, sn, k = math.cos(a), math.sin(a), 1.3 if sel else 1.0
-            pts = [v for dx, dy in SHAPES[aircraft_kind(p.type, p.category)]
+            pts = [v for dx, dy in SHAPES[kind]
                    for v in (x + k * (dx * c - dy * sn), y + k * (dx * sn + dy * c))]
             cv.create_polygon(pts, fill="#e53935" if sel else "#ff9d2e", outline="black")
-            if aircraft_kind(p.type, p.category) == "heli":      # rotor blades
+            if kind == "heli":      # rotor blades
                 for r in (math.pi / 4, -math.pi / 4):
                     bx, by = 11 * k * math.sin(a + r), -11 * k * math.cos(a + r)
                     cv.create_line(x - bx, y - by, x + bx, y + by, fill="black", width=2)
             if sel or z >= 10:
-                cv.create_text(x + 14, y, text=p.call, anchor="w", fill="black",
-                               font=("Segoe UI", 9, "bold"))
-        cv.create_rectangle(4, h - 76, 90, h - 4, fill="white", outline="#888888")
-        for i, (kind, label) in enumerate((("jet", "Jet"), ("prop", "Prop"),
-                                           ("heli", "Helicopter"), ("other", "Other"))):
-            ly = h - 66 + 17 * i
-            cv.create_polygon([v for dx, dy in SHAPES[kind] for v in (16 + 0.6 * dx, ly + 0.6 * dy)],
+                self.halo(cv, x + 14, y, p.call, anchor="w")
+        cv.create_rectangle(4, h - 118, 194, h - 4, fill="white", outline="#888888")
+        for i, (kind, label) in enumerate(KINDS):
+            lx, ly = 18 + 98 * (i // 6), h - 108 + 19 * (i % 6)
+            cv.create_polygon([v for dx, dy in SHAPES[kind] for v in (lx + 0.6 * dx, ly + 0.6 * dy)],
                               fill="#ff9d2e", outline="black")
-            cv.create_text(28, ly, text=label, anchor="w", fill="black", font=("Segoe UI", 8))
-        cv.create_text(w - 4, h - 4, text="\u00a9 OpenStreetMap contributors", anchor="se",
-                       fill="black", font=("Segoe UI", 8))
+            cv.create_text(lx + 14, ly, text=label, anchor="w", fill="black", font=("Segoe UI", 8))
+        credit = SAT_CREDIT if self.layer == "satellite" else "\u00a9 OpenStreetMap contributors"
+        self.halo(cv, w - 4, h - 4, credit, anchor="se", justify="right", width=max(120, w - 100),
+                  font=("Segoe UI", 8))
+
+    def toggle_layer(self):
+        if self.layer == "street":
+            try:
+                import PIL.Image          # noqa: F401
+            except ImportError:
+                messagebox.showinfo("Satellite view", "Satellite view needs Pillow.\n"
+                                    "Install it with:  py -m pip install pillow")
+                return
+            self.layer = "satellite"
+        else:
+            self.layer = "street"
+        self.layer_btn.config(text="Map" if self.layer == "satellite" else "Sat")
+        self.draw_map(time.time())
+
+    def halo(self, cv, x, y, text, **kw):
+        """Text with a dark outline so it reads on both maps and satellite imagery."""
+        font = kw.pop("font", ("Segoe UI", 9, "bold"))
+        for dx, dy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+            cv.create_text(x + dx, y + dy, text=text, fill="black", font=font, **kw)
+        cv.create_text(x, y, text=text, fill="white", font=font, **kw)
 
     def recentre(self):
         self.map_centre = None
@@ -989,6 +1228,7 @@ class App(tk.Tk):
         if self.tree.exists(self.selected):
             self.tree.selection_set(self.selected)
             self.tree.see(self.selected)
+        self.info.hidden = None
         self.draw_map(time.time())
         return True
 
@@ -1034,61 +1274,111 @@ class App(tk.Tk):
                 m.Tracking = False       # we command the axis rates ourselves
             except Exception:
                 pass
-            alt_az = int(m.AlignmentMode) == 0
-            self.eq = not alt_az
+            if int(m.AlignmentMode) != 0:
+                raise RuntimeError("This app only works in alt-az mode, but the driver reports an "
+                                   "equatorial mount. Set the driver to Alt-Az (e.g. GS Server), "
+                                   "then reconnect.")
             self.model = None
             can_move = bool(m.CanMoveAxis(0)) and bool(m.CanMoveAxis(1))
-            if self.eq and not can_move:
-                raise RuntimeError("EQ mode needs a driver with MoveAxis on both axes.")
             self.mount = m
             self.goto_mode = not can_move
             self.max_rate = self.read_max_rate()
+            self.goto_speed, self.signs_known = None, False
         except Exception as exc:
             self.mount = None
+            try:
+                m.Connected = False
+            except Exception:
+                pass
             messagebox.showerror("Couldn't connect", str(exc))
             return
-        if self.eq:
-            mode = f"EQ mode, max axis rate {self.max_rate:.1f} deg/s"
-        elif self.goto_mode:
+        if self.goto_mode:
             messagebox.showwarning(
                 "Limited mode",
-                "This driver is not reporting alt-az mode with MoveAxis support, so the "
+                "This driver does not support MoveAxis on both axes, so the "
                 "app will fall back to repeated GoTo commands. That works for testing "
-                "but will be jerky, not smooth tracking.\n\nFor real tracking put the "
-                "mount in alt-az mode and use a driver that supports it.")
+                "but will be jerky, not smooth tracking.\n\nFor real tracking use a "
+                "driver that supports MoveAxis.")
             mode = "GoTo fallback"
         else:
             mode = f"smooth rate mode, max axis rate {self.max_rate:.1f} deg/s"
+            if not self.rate_known:
+                mode += " - ASSUMED, the driver didn't report it"
         self.s["state"].set(f"Connected: {progid} ({mode})")
 
     def read_max_rate(self):
+        """Fastest MoveAxis rate the driver reports for both axes, or a cautious guess."""
+        self.rate_known = True
         try:
-            rates = self.mount.AxisRates(0)
-            return max(float(rates.Item(i).Maximum) for i in range(1, int(rates.Count) + 1))
+            tops = []
+            for axis in (0, 1):
+                rates = self.mount.AxisRates(axis)
+                tops.append(max(float(rates.Item(i).Maximum) for i in range(1, int(rates.Count) + 1)))
+            return min(tops)
         except Exception:
+            self.rate_known = False
             return 2.0
 
+    def speed_limit(self):
+        """The most the app will ask of either axis, deg/s."""
+        own = fnum(self.v["maxrate"], 0.0)
+        if own <= 0:
+            return self.max_rate          # everything the driver allows
+        return min(own, self.max_rate) if self.rate_known else own
+
+    def set_rate(self, axis, rate, now):
+        """Send MoveAxis only when the speed really changes, so the mount isn't
+        interrupted ten times a second while it is still accelerating."""
+        last, t_sent = self.sent.get(axis, (None, 0.0))
+        if (last is None or now - t_sent >= 1.0 or last * rate <= 0
+                or abs(rate - last) > max(0.01, 0.03 * abs(last))):
+            self.mount.MoveAxis(axis, rate)
+            self.sent[axis] = (rate, now)
+
+    def measure_speed(self, now, alt, az):
+        """How fast the mount is really moving (fastest axis), over about a second."""
+        h = self.history
+        h.append((now, alt, az))
+        while len(h) > 2 and now - h[1][0] >= 1.0:
+            h.pop(0)
+        t0, alt0, az0 = h[0]
+        if now - t0 < 0.5:
+            return None
+        return max(abs(wrap180(az - az0)), abs(alt - alt0)) / (now - t0)
+
+    def log(self, row):
+        try:
+            os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+            new = self.log_new
+            with open(LOG_FILE, "w" if new else "a") as f:
+                if new:
+                    f.write("time,limit,driver_max,asked_az,asked_alt,actual,err_az,err_alt\n")
+                f.write(row + "\n")
+            self.log_new = False
+        except OSError:
+            pass
+
     # ------------------------------------------------------------- tracking
-    def base(self, t):
+    def base(self, t, horizon=30.0):
         """Raw predicted (el, az) of the tracked plane, with decaying blend."""
-        lat, lon, h = self.rec.position(t + self.lead + self.t_off)
+        lat, lon, h = self.rec.position(t + self.lead + self.t_off, horizon)
         el, az, _ = look_angles(self.obs, lat, lon, h)
         k = math.exp(-(t - self.t_blend) / self.BLEND_TAU)
         return el + self.blend[0] * k, az + self.blend[1] * k
 
     def to_mount(self, el, az):
         """Where the mount must read to point at a true (el, az); identity without a correction."""
-        if self.model is None or self.eq:
+        if self.model is None:
             return el, az
         return model_to_mount(self.model["par"], el, az)
 
     def to_true(self, alt, az):
-        if self.model is None or self.eq:
+        if self.model is None:
             return alt, az
         return model_to_true(self.model["par"], alt, az)
 
-    def aim(self, t):
-        el, az = self.base(t)
+    def aim(self, t, horizon=30.0):
+        el, az = self.base(t, horizon)
         return el + self.alt_off, (az + self.az_off) % 360.0
 
     def sun_conflict(self, el, az, t):
@@ -1120,23 +1410,43 @@ class App(tk.Tk):
             self.s["state"].set("Refused: aircraft is within 10 deg of the Sun. Tick the "
                                 "solar filter box only if one is fitted.")
             return
+        self.slews, self.limited = 0, False
+        self.history, self.sent = [], {}
         try:
-            if self.eq:
-                if int(self.mount.SideOfPier) not in (0, 1):
-                    raise RuntimeError("The driver doesn't report which side of the pier it is on.")
-                dec, ha = swap_frame(el, az, self.obs[0])
-                self.mount.Tracking = True      # required for an RA/Dec GoTo
-                ra = (float(self.mount.SiderealTime) - ha / 15.0) % 24.0
-                self.mount.SlewToCoordinatesAsync(ra, dec)
-            else:
-                m_el, m_az = self.to_mount(el, az)
-                self.mount.SlewToAltAzAsync(m_az, m_el)
+            if not self.slew_ahead(now):
+                return
         except Exception as exc:
             messagebox.showerror("Slew failed", f"The mount wouldn't slew:\n{exc}")
             return
-        self.mode, self.t_slew = "slewing", now
         self.map.focus_set()      # so the arrow keys nudge rather than scroll the list
         self.tick()
+
+    def slew_ahead(self, now):
+        """GoTo where the aircraft WILL be when the mount gets there, not where it is now."""
+        m_alt, m_az = self.pointing()
+        speed = self.goto_speed or 0.5 * self.max_rate     # cautious until measured
+        wait = 0.0
+        for _ in range(5):      # the arrival point and the slew time depend on each other
+            el, az = self.aim(now + wait, 90.0)
+            c_el, c_az = self.to_mount(el, az)
+            far = max(abs(wrap180(c_az - m_az)), abs(c_el - m_alt))   # axes move together
+            wait = min(far / speed + self.SETTLE_S, 75.0)
+        if el < self.min_alt - 2.0:
+            self.stop("The aircraft will be below the minimum elevation before the mount gets there.")
+            return False
+        if self.sun_conflict(el, az, now + wait):
+            self.stop("Refused: the aircraft will be within 10 deg of the Sun when the mount arrives.")
+            return False
+        try:
+            self.mount.Tracking = False     # some drivers turn it on after a GoTo
+        except Exception:
+            pass
+        self.mount.SlewToAltAzAsync(c_az, max(c_el, 0.0))
+        self.mode, self.t_slew = "slewing", now
+        self.slew_from = (m_alt, m_az)
+        self.slews += 1
+        self.slew_done, self.t_due = False, now + wait
+        return True
 
     def tick(self):
         if self.mode == "idle":
@@ -1178,16 +1488,27 @@ class App(tk.Tk):
 
         if self.mode == "slewing":
             self.s["state"].set("Slewing to the aircraft...")
-            if self.eq and self.sun_conflict(*self.pointing()[:2], now):
-                self.stop("STOPPED: slew passed within 10 deg of the Sun.")
-            elif now - self.t_slew > 90:
+            if now - self.t_slew > 90:
                 self.stop("Slew timed out.")
             elif not bool(self.mount.Slewing):
+                m_alt, m_az = self.pointing()
+                far = max(abs(wrap180(m_az - self.slew_from[1])), abs(m_alt - self.slew_from[0]))
+                if far > 5.0 and not self.slew_done:    # learn how fast this mount does a GoTo
+                    self.goto_speed = far / max(now - self.t_slew - self.SETTLE_S, 0.5)
+                self.slew_done = True
+                c_el, c_az = self.to_mount(tgt_el, tgt_az)
+                if ang_sep(c_el, c_az, m_alt, m_az) > self.CLOSE_DEG:
+                    if now < self.t_due:        # got there first: wait for the aircraft
+                        self.s["state"].set("Waiting for the aircraft to arrive...")
+                        return
+                    if self.slews < self.MAX_SLEWS:
+                        self.slew_ahead(now)
+                        return
                 self.mode = "tracking"
-                if self.eq:             # find which way each axis turns
+                if not self.goto_mode and not self.signs_known:  # find which way each axis turns
                     self.mount.Tracking = False
                     self.mode, self.t_slew = "testing0", now
-                    self.cal = self.pointing()[2:]
+                    self.cal = self.pointing()
                     self.mount.MoveAxis(0, 0.5)
             return
 
@@ -1195,10 +1516,10 @@ class App(tk.Tk):
             self.s["state"].set("Checking axis directions...")
             if now - self.t_slew < 1.0:
                 return
-            i = int(self.mode[-1])                    # 0 = RA axis, 1 = Dec axis
+            i = int(self.mode[-1])                    # 0 = azimuth, 1 = altitude
             self.mount.MoveAxis(i, 0.0)
-            here = self.pointing()[2:]
-            moved = wrap180(here[i] - self.cal[i])    # here = (hour angle, dec)
+            here = self.pointing()                    # (alt, az)
+            moved = wrap180(here[1 - i] - self.cal[1 - i])
             if abs(moved) < 0.05:
                 self.stop("STOPPED: an axis didn't move during the direction check.")
                 return
@@ -1209,7 +1530,7 @@ class App(tk.Tk):
                 self.mode, self.t_slew, self.cal = "testing1", now, here
                 self.mount.MoveAxis(1, 0.5)
             else:
-                self.mode = "tracking"
+                self.mode, self.signs_known = "tracking", True
             return
 
         if self.goto_mode:
@@ -1218,7 +1539,7 @@ class App(tk.Tk):
             self.s["state"].set("TRACKING (GoTo fallback)")
             return
 
-        m_alt, m_az, m_ha, m_dec = self.pointing()
+        m_alt, m_az = self.pointing()
         t_alt, t_az = self.to_true(m_alt, m_az)
         self.last_mount = (t_alt, t_az)
         self.s["mount"].set(f"elev {m_alt:.2f}, az {m_az:.2f} deg")
@@ -1233,61 +1554,39 @@ class App(tk.Tk):
         c_el, c_az = self.to_mount(tgt_el, tgt_az)      # where the mount itself must point
         err_az, err_alt = wrap180(c_az - m_az), c_el - m_alt
         if ang_sep(c_el, c_az, m_alt, m_az) > self.LOST_DEG:
-            self.stop("STOPPED: mount is too far from the target. Check alignment, then retry.")
+            self.stop(f"STOPPED: fell too far behind with the speed limit at {self.speed_limit():.2f} "
+                      f"deg/s. Compare 'mount doing' with the limit in Rates."
+                      if self.limited else
+                      "STOPPED: mount is too far from the target. Check alignment, then retry.")
             return
-        # axis 0 / axis 1 = azimuth / altitude, or hour angle / declination
-        if self.eq:
-            dec1, ha1 = swap_frame(tgt_el, tgt_az, self.obs[0])
-            dec2, ha2 = swap_frame(el2, az2, self.obs[0])
-            over = self.past_meridian(m_ha)
-            if over > self.MERIDIAN_LIMIT:
-                self.stop(f"STOPPED: {over:.0f} deg past the meridian. Press Track again to re-slew.")
-                return
-            if abs(dec1) > 85.0:
-                self.stop("STOPPED: target is too close to the celestial pole for EQ tracking.")
-                return
-            names = ("RA", "Dec")
-            errs = (wrap180(ha1 - m_ha), dec1 - m_dec)
-            motion = (wrap180(ha2 - ha1), dec2 - dec1)
-            signs = self.signs
-        else:
-            names = ("az", "alt")
-            errs = (err_az, err_alt)
-            e2, a2 = self.to_mount(el2, az2)
-            motion = (wrap180(a2 - c_az), e2 - c_el)
-            signs = (1.0, 1.0)
+        # axis 0 = azimuth, axis 1 = altitude
+        names = ("az", "alt")
+        errs = (err_az, err_alt)
+        e2, a2 = self.to_mount(el2, az2)
+        motion = (wrap180(a2 - c_az), e2 - c_el)
         cmd = [d / self.PRED_DT + self.KP * e for d, e in zip(motion, errs)]
-        lim = 0.9 * self.max_rate
-        limited = max(map(abs, cmd)) > lim
+        lim = self.speed_limit()
+        limited = self.limited = max(map(abs, cmd)) > lim
         cmd = [max(-lim, min(lim, c)) for c in cmd]
         for i in (0, 1):
-            self.mount.MoveAxis(i, signs[i] * cmd[i])
+            self.set_rate(i, self.signs[i] * cmd[i], now)
+        actual = self.measure_speed(now, m_alt, m_az)
+        moving = "?" if actual is None else f"{actual:.2f}"
+        self.log(f"{time.strftime('%H:%M:%S')},{lim:.2f},{self.max_rate:.2f},{cmd[0]:.2f},{cmd[1]:.2f},"
+                 f"{moving},{errs[0]:.2f},{errs[1]:.2f}")
         note = ""
         if limited:
             note = "  (axis speed limit reached)"
-        elif tgt_el > 80 and not self.eq:
+        elif tgt_el > 80:
             note = "  (near the zenith - azimuth moves fast)"
         self.s["state"].set("TRACKING" + note)
         self.s["err"].set(f"{names[0]} {errs[0]:+.2f}, {names[1]} {errs[1]:+.2f} deg")
-        self.s["rates"].set(f"{names[0]} {cmd[0]:+.2f}, {names[1]} {cmd[1]:+.2f} deg/s")
+        self.s["rates"].set(f"asked {names[0]} {cmd[0]:+.2f}, {names[1]} {cmd[1]:+.2f}; "
+                            f"mount doing {moving}; limit {lim:.2f} deg/s")
 
     def pointing(self):
-        """Where the mount points now: (alt, az, hour angle, dec)."""
-        m = self.mount
-        if not self.eq:
-            return float(m.Altitude), float(m.Azimuth), 0.0, 0.0
-        ha = wrap180((float(m.SiderealTime) - float(m.RightAscension)) * 15.0)
-        dec = float(m.Declination)
-        alt, az = swap_frame(dec, ha, self.obs[0])
-        return alt, az, ha, dec
-
-    def past_meridian(self, ha):
-        """Degrees the counterweight has gone above level (0 if it hasn't)."""
-        west = 1.0 if int(self.mount.SideOfPier) == 0 else -1.0
-        if self.obs[0] < 0:
-            west = -west
-        h = wrap180(ha) * west
-        return min(-h, 180.0 + h) if h < 0 else 0.0
+        """Where the mount points now: (alt, az)."""
+        return float(self.mount.Altitude), float(self.mount.Azimuth)
 
     # ------------------------------------------------------------- controls
     def stop(self, msg="Stopped."):
@@ -1321,6 +1620,12 @@ class App(tk.Tk):
             return
         self.nudge(**kw)
 
+    def open_camera(self):
+        if getattr(self, "camera", None) is None:
+            self.camera = CameraWindow(self, BASE_DIR)
+        else:
+            self.camera.deiconify()
+
     def reset_nudges(self):
         self.alt_off = self.az_off = self.t_off = 0.0
         self.show_offsets()
@@ -1331,6 +1636,8 @@ class App(tk.Tk):
 
     def on_close(self):
         self.stop("Closed.")
+        if getattr(self, "camera", None) is not None:
+            self.camera.close()
         self.quit.set()
         self.save_settings()
         try:

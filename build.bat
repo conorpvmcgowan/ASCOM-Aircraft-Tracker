@@ -1,7 +1,7 @@
 @echo off
 cd /d "%~dp0"
-py -m pip install pyinstaller pywin32
-py -m PyInstaller --noconfirm --onefile --windowed --name AircraftTracker --icon icon.ico --hidden-import win32com.client aircraft_tracker.py
+py -m pip install pyinstaller pywin32 pillow numpy zwoasi
+py -m PyInstaller --noconfirm --onefile --windowed --name AircraftTracker --icon icon.ico --hidden-import win32com.client --hidden-import zwoasi aircraft_tracker.py
 if not exist dist\AircraftTracker.exe (
   echo BUILD FAILED - see the errors above.
   pause
