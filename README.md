@@ -1,5 +1,7 @@
 **[Download the latest AircraftTracker.exe](https://github.com/conorpvmcgowan/ASCOM-Aircraft-Tracker/releases/latest/download/AircraftTracker.exe)**
 
+_Use the above link and not the green 'code' button to get the latest version of the .exe_
+
 Aircraft Tracker
 
 A Windows app that tracks aircraft with an ASCOM telescope mount (alt-az or EQ). It shows nearby planes on a live map, with different symbols for jets, props and helicopters.
